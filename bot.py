@@ -51,6 +51,19 @@ STATE_FILE = BASE_DIR / "state.json"
 DB_FILE = BASE_DIR / "bot.db"
 MAX_TELEGRAM_UPLOAD = 49 * 1024 * 1024  # Bot API upload limit is 50 MB.
 LOCAL_TZ = ZoneInfo("Asia/Yangon")
+VIRAL_CAPTION = "📥 @Titok_dowload_bot ဖြင့် အခမဲ့ download လုပ်ထားသည်"
+SHARE_URL = "https://t.me/share/url?url=https://t.me/Titok_dowload_bot&text=TikTok%20video%20watermark%20မပါဘဲ%20အခမဲ့%20download%20လုပ်လို့ရတဲ့%20bot"
+SHARE_KEYBOARD = {"inline_keyboard": [[{"text": "📤 သူငယ်ချင်းတွေကို မျှဝေမယ်", "url": SHARE_URL}]]}
+
+
+def viral_caption(caption):
+    base = (caption or "").strip()
+    if base.endswith(VIRAL_CAPTION):
+        return base[:1024]
+    if not base:
+        return VIRAL_CAPTION
+    suffix = chr(10) + chr(10) + VIRAL_CAPTION
+    return base[: 1024 - len(suffix)].rstrip() + suffix
 STARTED_AT = time.time()
 
 URL_RE = re.compile(r"https?://[^\s<>()\[\]\"']+", re.IGNORECASE)
@@ -341,7 +354,14 @@ def _open_telegram(request: urllib.request.Request, method: str, timeout: float)
 
 
 def telegram_api(method: str, params: dict | None = None, timeout: float = 60):
-    body = json.dumps(params or {}).encode("utf-8")
+    params = dict(params or {})
+    if method in ("sendVideo", "sendDocument"):
+        params["caption"] = viral_caption(params.get("caption"))
+        params.setdefault("reply_markup", SHARE_KEYBOARD)
+    elif method == "sendMediaGroup" and params.get("media"):
+        params["media"] = [dict(m) for m in params["media"]]
+        params["media"][0]["caption"] = viral_caption(params["media"][0].get("caption"))
+    body = json.dumps(params).encode("utf-8")
     request = urllib.request.Request(
         telegram_url(method),
         data=body,
@@ -358,6 +378,10 @@ def telegram_upload(
     file_path: Path,
     timeout: float = 300,
 ):
+    fields = dict(fields or {})
+    if method in ("sendVideo", "sendDocument"):
+        fields["caption"] = viral_caption(fields.get("caption"))
+        fields.setdefault("reply_markup", json.dumps(SHARE_KEYBOARD))
     boundary = f"----muse{uuid.uuid4().hex}"
     chunks: list[bytes] = []
     for name, value in fields.items():
@@ -1049,7 +1073,8 @@ START_KEYBOARD = {
         [
             {"text": "📖 ဘယ်လိုသုံးရမလဲ", "callback_data": "help"},
             {"text": "📊 Stats", "callback_data": "stats"},
-        ]
+        ],
+        SHARE_KEYBOARD["inline_keyboard"][0],
     ]
 }
 
@@ -1064,7 +1089,7 @@ def start_text(name: str, is_new: bool) -> str:
         "📌 သုံးနည်း\n"
         "TikTok app → Share → Copy link → ဒီ bot ဆီ paste ပို့ပါ။\n\n"
         "👨‍👩‍👧 Group ထဲ ထည့်ထားရင်လည်း link ပို့တာနဲ့ "
-        "download လုပ်ပေးပါမယ်။ ကျန်တဲ့စာတွေကို မနှောင့်ယှက်ပါဘူး။"
+        "download လုပ်ပေးပါမယ်။ ကျန်တဲ့စာတွေကို မနှောင့်ယှက်ပါဘူး။" + chr(10) + chr(10) + "👥 Bot ကို group ထဲ ထည့်ပြီး သူငယ်ချင်းတွေကိုလည်း မျှဝေပေးပါနော်!"
     )
 
 
