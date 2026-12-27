@@ -1081,20 +1081,33 @@ def handle_tiktok_link(
             images = next((d["images"] for d in datas if d.get("images")), [])
             if images:
                 try:
-                        send_photos(chat_id, message_id, images, caption)
+                    send_photos(chat_id, message_id, images, caption)
+                    record_event("download_ok", user_id, chat_id)
+                    return
+                except Exception as exc:
+                    log_error("photo_send", exc)
+                photo_data = fetch_photo_images(url)
+                if photo_data and photo_data.get("images") and photo_data.get("images") != images:
+                    try:
+                        send_photos(chat_id, message_id, photo_data["images"], caption)
                         record_event("download_ok", user_id, chat_id)
                         return
                     except Exception as exc:
-                        log_error("photo_send", exc)
-                    photo_data = fetch_photo_images(url)
-                    if photo_data and photo_data.get("images") and photo_data.get("images") != images:
-                        try:
-                            send_photos(chat_id, message_id, photo_data["images"], caption)
-                            record_event("download_ok", user_id, chat_id)
-                            return
-                        except Exception as exc:
-                            log_error("photo_send_retry", exc)
-                    send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
+                        log_error("photo_send_retry", exc)
+                send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
+                return
+            candidates = []
+            for d in datas:
+                if d.get("play"):
+                    candidates.append((d.get("provider"), d["play"], int(d.get("size") or 0)))
+                for alt in d.get("alternates") or []:
+                    candidates.append((d.get("provider"), alt, 0))
+            for provider, candidate, size in candidates:
+                if size and size > 20 * 1024 * 1024:
+                    continue
+                try:
+                    _send_video_and_cache(chat_id, message_id, candidate, caption, cache_keys)
+                    record_event("download_ok", user_id, chat_id)
                     return
                 except Exception as exc:
                     log.exception("sendVideo by URL failed; trying next")
