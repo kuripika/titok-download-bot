@@ -354,13 +354,13 @@ def _open_telegram(request: urllib.request.Request, method: str, timeout: float)
 
 
 def telegram_api(method: str, params: dict | None = None, timeout: float = 60):
-    params = dict(params or {})
-    if method in ("sendVideo", "sendDocument"):
-        params["caption"] = viral_caption(params.get("caption"))
-        params.setdefault("reply_markup", SHARE_KEYBOARD)
+    params = dict(params or {}); skip_viral = params.pop("_skip_viral_caption", False)
+    if method in ("sendVideo", "sendDocument", "sendPhoto"):
+        params["caption"] = params.get("caption") if skip_viral else viral_caption(params.get("caption"))
+        params.setdefault("reply_markup", SHARE_KEYBOARD) if not skip_viral else None
     elif method == "sendMediaGroup" and params.get("media"):
         params["media"] = [dict(m) for m in params["media"]]
-        params["media"][0]["caption"] = viral_caption(params["media"][0].get("caption"))
+        params["media"][0]["caption"] = params["media"][0].get("caption") if skip_viral else viral_caption(params["media"][0].get("caption"))
     body = json.dumps(params).encode("utf-8")
     request = urllib.request.Request(
         telegram_url(method),
@@ -378,10 +378,10 @@ def telegram_upload(
     file_path: Path,
     timeout: float = 300,
 ):
-    fields = dict(fields or {})
-    if method in ("sendVideo", "sendDocument"):
-        fields["caption"] = viral_caption(fields.get("caption"))
-        fields.setdefault("reply_markup", json.dumps(SHARE_KEYBOARD))
+    fields = dict(fields or {}); skip_viral = fields.pop("_skip_viral_caption", False)
+    if method in ("sendVideo", "sendDocument", "sendPhoto"):
+        fields["caption"] = fields.get("caption") if skip_viral else viral_caption(fields.get("caption"))
+        fields.setdefault("reply_markup", json.dumps(SHARE_KEYBOARD)) if not skip_viral else None
     boundary = f"----muse{uuid.uuid4().hex}"
     chunks: list[bytes] = []
     for name, value in fields.items():
@@ -543,7 +543,7 @@ def tikwm_fetch(url: str) -> dict:
         "id": str(data.get("id") or ""),
         "title": (data.get("title") or "").strip(),
         "author": ((data.get("author") or {}).get("unique_id") or "").strip(),
-        "images": data.get("images") or [],
+        "images": [fix(str(i)) for i in (data.get("images") or []) if i],
         "play": play,
         "size": int(data.get("size") or 0),
         "alternates": [a for a in alternates if a],
@@ -600,9 +600,9 @@ def drummerduck_fetch(url: str) -> dict:
     images = []
     variants = []
     for media in data.get("media") or []:
-        if media.get("type") == "photo" and media.get("url"):
+        if media.get("type") in ("photo", "image") and media.get("url"):
             images.append(media["url"])
-        for variant in media.get("variants") or []:
+        for variant in ([] if media.get("type") in ("photo", "image") else media.get("variants") or []):
             if variant.get("url"):
                 variants.append(variant)
     # Best quality that Telegram can fetch by URL (<=20 MB), else smallest.
@@ -701,7 +701,7 @@ def fetch_all_media(url: str) -> list[dict]:
                         results.append(data)
                         # Fast enough to send by URL: do not wait for the
                         # slower provider.
-                        if data.get("images") or (
+                        if data.get("images") or ("/photo/" not in url and
                             data.get("play")
                             and int(data.get("size") or 0) <= 20 * 1024 * 1024
                         ):
@@ -832,6 +832,137 @@ def download_file(url: str, dest: Path, expected_size: int = 0) -> Path:
     raise RuntimeError(f"download failed after retries: {last_exc}")
 
 
+# Photo-post helpers
+def _download_image(url, dest):
+    last_error = None
+    for attempt in range(3):
+        try:
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.tiktok.com/"}
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=30) as response:
+                content_type = response.headers.get_content_type()
+                body = response.read()
+            if len(body) < 100 or content_type == "text/html":
+                raise RuntimeError(f"bad image response {content_type} {len(body)} bytes")
+            dest.write_bytes(body)
+            return dest
+        except Exception as exc:
+            last_error = exc
+            time.sleep(1 + attempt)
+    raise RuntimeError(f"image download failed: {last_error}")
+
+
+def telegram_upload_media_group(chat_id, files, caption, message_id, first):
+    media = []
+    for index, path in enumerate(files):
+        item = {"type": "photo", "media": f"attach://photo{index}"}
+        if index == 0:
+            item["caption"] = viral_caption(caption) if first else (caption or "")
+        media.append(item)
+    fields = {"chat_id": chat_id, "media": json.dumps(media)}
+    if message_id:
+        fields["reply_parameters"] = json.dumps({"message_id": message_id})
+    boundary = "----roro" + uuid.uuid4().hex
+    crlf = chr(13) + chr(10)
+    parts = []
+    for name, value in fields.items():
+        parts.append(f"--{boundary}{crlf}Content-Disposition: form-data; name=\"{name}\"{crlf}{crlf}{value}{crlf}".encode())
+    for index, path in enumerate(files):
+        mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+        head = f"--{boundary}{crlf}Content-Disposition: form-data; name=\"photo{index}\"; filename=\"{path.name}\"{crlf}Content-Type: {mime}{crlf}{crlf}"
+        parts.append(head.encode() + path.read_bytes() + crlf.encode())
+    parts.append(f"--{boundary}--{crlf}".encode())
+    request = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup", data=b"".join(parts), headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not payload.get("ok"):
+        raise RuntimeError(f"sendMediaGroup upload: {payload.get('description')}")
+    return payload
+
+
+def send_photos(chat_id, message_id, image_urls, caption):
+    urls = []
+    for url in image_urls or []:
+        url = str(url).strip()
+        if url.startswith("//"):
+            url = "https:" + url
+        if url.startswith("/"):
+            url = "https://www.tikwm.com" + url
+        if url.startswith("http") and url not in urls:
+            urls.append(url)
+    if not urls:
+        raise RuntimeError("no image urls")
+    sent = 0
+    last_error = None
+    for start in range(0, len(urls), 10):
+        chunk = urls[start:start + 10]
+        first = start == 0
+        chunk_caption = caption if first else ""
+        try:
+            if len(chunk) == 1:
+                telegram_api("sendPhoto", {"chat_id": chat_id, "photo": chunk[0], "caption": chunk_caption, "reply_parameters": {"message_id": message_id}, "_skip_viral_caption": not first})
+            else:
+                media = [{"type": "photo", "media": url} for url in chunk]
+                media[0]["caption"] = chunk_caption
+                telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media, "reply_parameters": {"message_id": message_id}, "_skip_viral_caption": not first})
+            sent += len(chunk)
+            continue
+        except Exception as exc:
+            last_error = exc
+            log_error("photo_url_send", exc)
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for index, url in enumerate(chunk):
+                suffix = Path(urllib.parse.urlparse(url).path).suffix.lower()
+                if suffix not in (".jpg", ".jpeg", ".png", ".webp"):
+                    suffix = ".jpg"
+                try:
+                    files.append(_download_image(url, Path(tmp) / f"photo{index}{suffix}"))
+                except Exception as exc:
+                    last_error = exc
+                    log_error("photo_image_download", exc)
+            if not files:
+                continue
+            try:
+                if len(files) == 1:
+                    telegram_upload(method="sendPhoto", file_path=files[0], file_field="photo", fields={"chat_id": chat_id, "caption": chunk_caption, "reply_parameters": {"message_id": message_id}, "_skip_viral_caption": not first})
+                else:
+                    telegram_upload_media_group(chat_id, files, chunk_caption, message_id, first)
+                sent += len(files)
+            except Exception as exc:
+                last_error = exc
+                log_error("photo_upload_group", exc)
+                for index, path in enumerate(files):
+                    try:
+                        fields = {"chat_id": chat_id, "caption": chunk_caption if index == 0 else "", "reply_parameters": {"message_id": message_id}, "_skip_viral_caption": not (first and index == 0)}
+                        telegram_upload(method="sendPhoto", file_path=path, file_field="photo", fields=fields)
+                        sent += 1
+                    except Exception as exc2:
+                        last_error = exc2
+                        try:
+                            telegram_upload(method="sendDocument", file_path=path, file_field="document", fields=fields)
+                            sent += 1
+                        except Exception as exc3:
+                            last_error = exc3
+                            log_error("photo_single_upload", exc3)
+    if sent == 0:
+        raise RuntimeError(f"all photo sends failed: {last_error}")
+    return sent
+
+
+def fetch_photo_images(url):
+    # TikWM first, then drummerduck: both can return image lists.
+    # RFBuilder never returns images, so it is not tried here.
+    for fetch in (tikwm_fetch, drummerduck_fetch):
+        try:
+            data = fetch(url)
+        except Exception as exc:
+            log_error("photo_provider_" + fetch.__name__, exc)
+            continue
+        if data and data.get("images"):
+            return data
+    return None
+
 def download_tiktok(url: str, workdir: Path) -> tuple[Path, str]:
     """Download with yt-dlp; return (file, caption)."""
     import yt_dlp
@@ -953,36 +1084,21 @@ def handle_tiktok_link(
 
             images = next((d["images"] for d in datas if d.get("images")), [])
             if images:
-                media = [{"type": "photo", "media": img} for img in images[:10]]
-                if caption:
-                    media[0]["caption"] = caption
-                params = {"chat_id": chat_id, "media": media}
-                if message_id:
-                    params["reply_parameters"] = {"message_id": message_id}
-                telegram_api("sendMediaGroup", params, timeout=120)
-                record_event("download_ok", user_id, chat_id)
-                return
-
-            # (provider, url, size) candidates from every provider.
-            candidates = []
-            for data in datas:
-                if data.get("play"):
-                    candidates.append(
-                        (data.get("provider"), data["play"], int(data.get("size") or 0))
-                    )
-                for alt in data.get("alternates") or []:
-                    candidates.append((data.get("provider"), alt, 0))
-
-            # 3) Fastest: Telegram fetches the URL itself (20 MB limit),
-            #    no download/upload through this server at all.
-            url_candidates = [c for c in candidates if c[2] <= 20 * 1024 * 1024]
-            url_candidates.sort(key=lambda c: c[2] or 20 * 1024 * 1024)
-            for _provider, candidate, _size in url_candidates[:4]:
                 try:
-                    _send_video_and_cache(
-                        chat_id, message_id, candidate, caption, cache_keys
-                    )
-                    record_event("download_ok", user_id, chat_id)
+                        send_photos(chat_id, message_id, images, caption)
+                        record_event("download_ok", user_id, chat_id)
+                        return
+                    except Exception as exc:
+                        log_error("photo_send", exc)
+                    photo_data = fetch_photo_images(url)
+                    if photo_data and photo_data.get("images") and photo_data.get("images") != images:
+                        try:
+                            send_photos(chat_id, message_id, photo_data["images"], caption)
+                            record_event("download_ok", user_id, chat_id)
+                            return
+                        except Exception as exc:
+                            log_error("photo_send_retry", exc)
+                    send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
                     return
                 except Exception as exc:
                     log.exception("sendVideo by URL failed; trying next")
@@ -1018,6 +1134,19 @@ def handle_tiktok_link(
                     log_error("cdn_download", exc)
             # API paths exhausted: yt-dlp can pick a smaller format.
 
+        # Photo posts can reach here when the parallel race returned a
+        # video candidate first (short links hide /photo/); ask the
+        # image-capable providers directly, in order, before yt-dlp.
+        photo_data = fetch_photo_images(url)
+        if photo_data and photo_data.get("images"):
+            try:
+                send_photos(chat_id, message_id, photo_data["images"], caption if "caption" in locals() else "")
+                record_event("download_ok", user_id, chat_id)
+                return
+            except Exception as exc:
+                log_error("photo_send_fallback", exc)
+                send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
+                return
         # 5) Fallback: yt-dlp.
         with tempfile.TemporaryDirectory(prefix="tiktok-bot-") as tmp:
             file_path, caption = download_tiktok(url, Path(tmp))
@@ -1031,8 +1160,8 @@ def handle_tiktok_link(
                 record_event("download_fail", user_id, chat_id)
                 return
             is_video = file_path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
-            method = "sendVideo" if is_video else "sendDocument"
-            field = "video" if is_video else "document"
+            method = "sendVideo" if is_video else ("sendPhoto" if file_path.suffix.lower() in {".jpg", ".jpeg", ".png"} else "sendDocument")
+            field = "video" if is_video else ("photo" if method == "sendPhoto" else "document")
             fields = {"chat_id": chat_id, "supports_streaming": "true"}
             if caption:
                 fields["caption"] = caption
