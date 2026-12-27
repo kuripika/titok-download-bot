@@ -1675,7 +1675,173 @@ def main() -> None:
             backoff = min(backoff * 2, 60)
 
 
+
+
+# --- Owner-only PornHub downloader ---
+import secrets as _secrets
+
+PH_OWNER_ID = 9089749759
+_ph_pending = {}
+_ph_lock = threading.Lock()
+
+
+def _ph_urls(text):
+    urls = []
+    for match in URL_RE.finditer(text or ""):
+        url = match.group(0).rstrip(').,!?')
+        host_match = re.match(r'https?://([^/@:]+)', url, re.I)
+        if not host_match:
+            continue
+        host = host_match.group(1).lower()
+        if host == 'pornhub.com' or host.endswith('.pornhub.com'):
+            urls.append(url)
+    return urls
+
+
+def _ph_store(url):
+    token = _secrets.token_hex(6)
+    now = time.time()
+    with _ph_lock:
+        for key in [k for k, v in _ph_pending.items() if v[1] < now]:
+            _ph_pending.pop(key, None)
+        _ph_pending[token] = (url, now + 600)
+    return token
+
+
+def _ph_prompt(chat_id, message_id, url):
+    token = _ph_store(url)
+    markup = {"inline_keyboard": [[
+        {"text": "480p", "callback_data": f"ph:480:{token}"},
+        {"text": "1080p", "callback_data": f"ph:1080:{token}"},
+    ]]}
+    send_message(chat_id, "🎬 Quality ရွေးပါ:", reply_to=message_id, reply_markup=markup)
+
+
+def _ph_download(chat_id, message_id, url, height):
+    status_id = None
+    try:
+        try:
+            status = send_message(chat_id, "⏳ Download လုပ်နေပါတယ်...", reply_to=message_id)
+            if isinstance(status, dict):
+                status_id = status.get("message_id")
+        except Exception:
+            pass
+        import tempfile
+        import yt_dlp
+        with tempfile.TemporaryDirectory() as tmp:
+            options = {
+                "format": f"best[height<={height}][ext=mp4]/best[height<={height}]",
+                "outtmpl": str(Path(tmp) / "%(id)s.%(ext)s"),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 60,
+                "retries": 3,
+                "fragment_retries": 3,
+                "concurrent_fragment_downloads": 4,
+                "noprogress": True,
+            }
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("No media found for that link.")
+            files = [p for p in Path(tmp).rglob("*") if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+            if not files:
+                raise RuntimeError("Download produced no file.")
+            path = max(files, key=lambda p: p.stat().st_size)
+            if path.stat().st_size > MAX_UPLOAD_BYTES:
+                if height > 480:
+                    token = _ph_store(url)
+                    markup = {"inline_keyboard": [[{"text": "480p", "callback_data": f"ph:480:{token}"}]]}
+                    send_message(chat_id, "⚠️ ဖိုင်က 50MB ထက် ကြီးနေလို့ ပို့လို့မရပါ။ 480p နဲ့ စမ်းကြည့်ပါ။", reply_to=message_id, reply_markup=markup)
+                else:
+                    send_message(chat_id, "⚠️ ဖိုင်က 50MB ထက် ကြီးနေလို့ ပို့လို့မရပါ။", reply_to=message_id)
+                return
+            title = str(info.get("title") or "Video")[:1000]
+            fields = {"chat_id": chat_id, "caption": title, "supports_streaming": True, "_skip_viral_caption": True}
+            if message_id:
+                fields["reply_parameters"] = {"message_id": message_id}
+            for key in ("width", "height", "duration"):
+                if info.get(key):
+                    fields[key] = int(info[key])
+            telegram_upload(method="sendVideo", file_path=path, file_field="video", fields=fields, timeout=600)
+    except Exception:
+        log.exception("PornHub download failed")
+        try:
+            send_message(chat_id, "❌ Download မအောင်မြင်ပါ။ Link ကို စစ်ပြီး ထပ်စမ်းကြည့်ပါ။", reply_to=message_id)
+        except Exception:
+            pass
+    finally:
+        if status_id:
+            try:
+                telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": status_id})
+            except Exception:
+                pass
+
+
+_orig_handle_update = handle_update
+
+
+def handle_update(update):
+    chat_id = None
+    user_id = None
+    try:
+        query = update.get("callback_query") or {}
+        data = str(query.get("data") or "")
+        if data.startswith("ph:"):
+            user = query.get("from") or {}
+            user_id = user.get("id")
+            message = query.get("message") or {}
+            chat = message.get("chat") or {}
+            chat_id = chat.get("id")
+            if user_id != PH_OWNER_ID:
+                try:
+                    telegram_api("answerCallbackQuery", {"callback_query_id": query.get("id"), "text": "🔒 ဒီ link က bot owner အတွက်ပဲ ဖြစ်ပါတယ်။", "show_alert": True})
+                except Exception:
+                    pass
+                return
+            try:
+                telegram_api("answerCallbackQuery", {"callback_query_id": query.get("id")})
+            except Exception:
+                pass
+            parts = data.split(":")
+            if len(parts) != 3 or parts[1] not in ("480", "1080"):
+                send_message(chat_id, "❌ Link မမှန်ပါ။ ထပ်ပို့ကြည့်ပါ။")
+                return
+            with _ph_lock:
+                entry = _ph_pending.pop(parts[2], None)
+            if not entry or entry[1] < time.time():
+                send_message(chat_id, "❌ Link သက်တမ်းကုန်သွားပါပြီ။ ထပ်ပို့ကြည့်ပါ။")
+                return
+            _ph_download(chat_id, message.get("message_id"), entry[0], int(parts[1]))
+            return
+        message = update.get("message") or update.get("channel_post") or {}
+        text = message.get("text") or message.get("caption") or ""
+        urls = _ph_urls(text)
+        if urls:
+            user = message.get("from") or {}
+            user_id = user.get("id")
+            chat = message.get("chat") or {}
+            chat_id = chat.get("id")
+            if user_id != PH_OWNER_ID:
+                if chat.get("type") == "private":
+                    send_message(chat_id, "🔒 ဒီ link က bot owner အတွက်ပဲ ဖြစ်ပါတယ်။", reply_to=message.get("message_id"))
+                return
+            _ph_prompt(chat_id, message.get("message_id"), urls[0])
+            return
+    except Exception:
+        log.exception("PornHub handler failed")
+        if user_id == PH_OWNER_ID and chat_id:
+            try:
+                send_message(chat_id, "❌ တစ်ခုခု မှားသွားပါတယ်။ ထပ်စမ်းကြည့်ပါ။")
+            except Exception:
+                pass
+        return
+    return _orig_handle_update(update)
+
+
 if __name__ == "__main__":
+    
     if "--make-owner-code" in sys.argv:
         print(make_owner_code())
     else:
