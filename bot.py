@@ -872,12 +872,8 @@ def telegram_upload_media_group(chat_id, files, caption, message_id, first):
         head = f"--{boundary}{crlf}Content-Disposition: form-data; name=\"photo{index}\"; filename=\"{path.name}\"{crlf}Content-Type: {mime}{crlf}{crlf}"
         parts.append(head.encode() + path.read_bytes() + crlf.encode())
     parts.append(f"--{boundary}--{crlf}".encode())
-    request = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup", data=b"".join(parts), headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    if not payload.get("ok"):
-        raise RuntimeError(f"sendMediaGroup upload: {payload.get('description')}")
-    return payload
+    request = urllib.request.Request(telegram_url("sendMediaGroup"), data=b"".join(parts), headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    return _open_telegram(request, "sendMediaGroup", 120)
 
 
 def send_photos(chat_id, message_id, image_urls, caption):
