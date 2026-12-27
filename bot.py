@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
+import uuid; import ph_helpers as _ph
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1877,7 +1877,7 @@ def _ph_opts(fmt, outtmpl, section=None):
         "fragment_retries": 10,
         "concurrent_fragment_downloads": 4,
         "socket_timeout": 30,
-        "http_headers": {"User-Agent": PH_UA},
+        "http_headers": _ph.headers(PH_UA), **({"impersonate": _t} if (_t := _ph.impersonate_target(log)) is not None else {}),
     }
     ffmpeg = _ph_ffmpeg()
     if ffmpeg:
@@ -1890,7 +1890,7 @@ def _ph_opts(fmt, outtmpl, section=None):
 
 
 def _ph_fetch(url, fmt, outtmpl, section=None):
-    with yt_dlp.YoutubeDL(_ph_opts(fmt, outtmpl, section)) as ydl:
+    with _ph.RetryingYoutubeDL(yt_dlp, log, _ph_opts(fmt, outtmpl, section)) as ydl:
         info = ydl.extract_info(url, download=True)
     for item in (info or {}).get("requested_downloads") or []:
         path = item.get("filepath")
@@ -1930,12 +1930,12 @@ def _ph_download(chat_id, message_id, url, height):
         except Exception:
             pass
         try:
-            probe = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": 30, "http_headers": {"User-Agent": PH_UA}}
-            with yt_dlp.YoutubeDL(probe) as ydl:
+            probe = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": 30, "http_headers": _ph.headers(PH_UA), **({"impersonate": _t} if (_t := _ph.impersonate_target(log)) is not None else {})}
+            with _ph.RetryingYoutubeDL(yt_dlp, log, probe) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception:
-            log.exception("PornHub extraction failed")
-            send_message(chat_id, "❌ Video info ယူလို့ မရပါ။ Link ကို စစ်ပြီး ထပ်စမ်းကြည့်ပါ။")
+            log.error("PornHub extraction failed: %s", _ph.last_error()); log.exception("PornHub extraction failed")
+            send_message(chat_id, f"❌ Video info ယူလို့ မရပါ။ Link ကို စစ်ပြီး ထပ်စမ်းကြည့်ပါ။ ({_ph.last_reason()})")
             return
         title = (info or {}).get("title") or "Video"
         duration = float((info or {}).get("duration") or 0)
