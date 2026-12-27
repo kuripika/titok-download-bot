@@ -602,7 +602,12 @@ def mint_drummer_key() -> None:
 
 
 def drummerduck_fetch(url: str) -> dict:
-    """Free extract API with sized quality variants (verified 2026-12-25)."""
+    """Free extract API with sized quality variants (verified 2026-12-25).
+
+    Request format checked 2026-12-27: GET /api/extract?url=<quoted url>
+    with a Bearer key is correct; it still answers HTTP 400 for some
+    /photo/ posts, so fetch_photo_images falls through to TTGet.
+    """
     api = (
         "https://download-tktk-video.drummerduck.com/api/extract?url="
         + urllib.parse.quote(url, safe="")
@@ -688,6 +693,65 @@ def rfbuilder_fetch(url: str) -> dict:
         "size": int(payload.get("size") or 0),
         "alternates": [],
         "provider": "rfbuilder",
+    }
+
+
+def ttget_fetch(url: str) -> dict:
+    """TTGet free API (5 req/day/IP): photo posts only, last resort.
+
+    Verified 2026-12-27: data.images[].url_list[0] are the full photos
+    and data.desc is the caption. Single attempt only: the retries in
+    _get_json would burn the tiny daily quota on a failure.
+    """
+    api = "https://api.ttget.com/free/tiktok?url=" + urllib.parse.quote(url, safe="")
+    request = urllib.request.Request(
+        api,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                import gzip
+
+                raw = gzip.decompress(raw)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"TTGet API error: HTTP {exc.code}") from None
+    payload = json.loads(raw.decode("utf-8"))
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"TTGet API error: {str(payload)[:200]}")
+    images = []
+    for image in data.get("images") or []:
+        if isinstance(image, dict):
+            url_list = image.get("url_list") or []
+            candidate = url_list[0] if url_list else image.get("url")
+        else:
+            candidate = image
+        candidate = str(candidate or "").strip()
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+        if candidate.startswith("http") and candidate not in images:
+            images.append(candidate)
+    if not images:
+        raise RuntimeError(f"TTGet API error: no images in {str(payload)[:200]}")
+    author = data.get("author") or {}
+    if isinstance(author, dict):
+        author = author.get("unique_id") or author.get("nickname") or ""
+    id_match = re.search(r"/(?:video|photo)/([0-9]+)", url)
+    return {
+        "id": str(data.get("id") or data.get("aweme_id") or (id_match.group(1) if id_match else "")),
+        "title": (data.get("desc") or "").strip(),
+        "author": str(author or "").strip(),
+        "images": images,
+        "play": None,
+        "size": 0,
+        "alternates": [],
+        "provider": "ttget",
     }
 
 
@@ -966,9 +1030,11 @@ def send_photos(chat_id, message_id, image_urls, caption):
 
 
 def fetch_photo_images(url):
-    # TikWM first, then drummerduck: both can return image lists.
-    # RFBuilder never returns images, so it is not tried here.
-    for fetch in (tikwm_fetch, drummerduck_fetch):
+    # Order: TikWM -> drummerduck -> TTGet (5/day, so last). All three
+    # can return image lists; RFBuilder never does, so it is not tried.
+    # TTGet quota is tiny: only spend it on known photo posts.
+    providers = (tikwm_fetch, drummerduck_fetch, ttget_fetch) if "/photo/" in url else (tikwm_fetch, drummerduck_fetch)
+    for fetch in providers:
         try:
             data = fetch(url)
         except Exception as exc:
@@ -1089,6 +1155,24 @@ def handle_tiktok_link(
 
     threading.Thread(target=delayed_status, daemon=True).start()
     try:
+        # Photo post: try every image provider (TikWM -> drummerduck ->
+        # TTGet) and send the photos before any slideshow mp4/document
+        # fallback below can run.
+        if "/photo/" in url:
+            photo_data = fetch_photo_images(url)
+            if photo_data and photo_data.get("images"):
+                title = (photo_data.get("title") or "").strip()
+                author = (photo_data.get("author") or "").strip()
+                photo_caption = chr(10).join(
+                    p for p in (title, f"@{author}" if author else "") if p
+                )[:1000]
+                try:
+                    send_photos(chat_id, message_id, photo_data["images"], photo_caption)
+                    record_event("download_ok", user_id, chat_id)
+                except Exception as exc:  # noqa: BLE001
+                    log_error("photo_send", exc)
+                    send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
+                return
         # 2) Fast path: free APIs give direct video URLs.
         try:
             datas = fetch_all_media(url)
@@ -1125,11 +1209,6 @@ def handle_tiktok_link(
                         log_error("photo_send_retry", exc)
                 send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
                 return
-            if "/photo/" in url:
-                photo_data = fetch_photo_images(url)
-                if photo_data and photo_data.get("images"):
-                    send_photos(chat_id, message_id, photo_data["images"], photo_data.get("caption") or caption)
-                    return
             candidates = []
             for d in datas:
                 if d.get("play"):
@@ -1186,7 +1265,9 @@ def handle_tiktok_link(
         # Photo posts can reach here when the parallel race returned a
         # video candidate first (short links hide /photo/); ask the
         # image-capable providers directly, in order, before yt-dlp.
-        photo_data = fetch_photo_images(url)
+        # Known /photo/ posts already tried every image provider above;
+        # do not spend TTGet quota again here.
+        photo_data = fetch_photo_images(url) if "/photo/" not in url else None
         if photo_data and photo_data.get("images"):
             try:
                 send_photos(chat_id, message_id, photo_data["images"], caption if "caption" in locals() else "")
