@@ -517,7 +517,7 @@ def resolve_tiktok_url(url: str) -> str:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             final = resp.geturl()
-        if "/photo/" in final or "/(?:video|photo)/" in final:
+        if "/photo/" in final or "/video/" in final:
             return final.split("?")[0]
     except Exception:
         log.exception("resolve_tiktok_url failed for %s", url)
@@ -1160,7 +1160,7 @@ def handle_tiktok_link(
                         )
                         if file_path.stat().st_size > MAX_TELEGRAM_UPLOAD:
                             continue
-                        fields = {"chat_id": chat_id, "supports_streaming": "true", "reply_parameters": {"message_id": message_id}}
+                        fields = {"chat_id": chat_id, "supports_streaming": "true", "reply_parameters": {"message_id": message_id}}; fields.update({k: str(v) for k, v in (("width", locals().get("width")), ("height", locals().get("height")), ("duration", locals().get("duration"))) if v})
                         if caption:
                             fields["caption"] = caption
                         result = telegram_upload(
@@ -1211,7 +1211,7 @@ def handle_tiktok_link(
             is_video = file_path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
             method = "sendPhoto" if file_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} else "sendVideo"
             field = "photo" if method == "sendPhoto" else "video"
-            fields = {"chat_id": chat_id, "supports_streaming": "true", "reply_parameters": {"message_id": message_id}}
+            fields = {"chat_id": chat_id, "supports_streaming": "true", "reply_parameters": {"message_id": message_id}}; fields.update({k: str(v) for k, v in (("width", locals().get("width")), ("height", locals().get("height")), ("duration", locals().get("duration"))) if v})
             if caption:
                 fields["caption"] = caption
             try:
