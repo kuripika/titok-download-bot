@@ -2055,6 +2055,39 @@ def _ph_download(chat_id, message_id, url, height):
         _shutil.rmtree(tmp, ignore_errors=True)
 
 
+if False:
+    if "--make-owner-code" in sys.argv:
+        print(make_owner_code())
+    else:
+        main()
+
+
+# Fixes for split download: yt_dlp/PH_UA were not global, and
+# telegram_upload expects a Path and the viral-caption skip flag.
+import yt_dlp
+
+PH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+def _ph_send_file(chat_id, path, caption):
+    fields = {
+        "chat_id": chat_id,
+        "caption": caption[:1024],
+        "supports_streaming": True,
+        "_skip_viral_caption": True,
+    }
+    result = telegram_upload(
+        method="sendVideo",
+        file_path=Path(path),
+        file_field="video",
+        fields=fields,
+        timeout=600,
+    )
+    if isinstance(result, dict) and result.get("ok") is False:
+        raise RuntimeError(str(result)[:300])
+    return result
+
+
 if __name__ == "__main__":
     if "--make-owner-code" in sys.argv:
         print(make_owner_code())
