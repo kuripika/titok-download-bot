@@ -389,7 +389,7 @@ def telegram_upload(
         chunks.append(
             f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
         )
-        chunks.append(str(value).encode("utf-8"))
+        chunks.append((json.dumps(value) if isinstance(value, (dict, list)) else str(value)).encode("utf-8"))
         chunks.append(b"\r\n")
     content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
     chunks.append(f"--{boundary}\r\n".encode())
@@ -512,6 +512,18 @@ def _get_json(api_url: str, timeout: float = 10, extra_headers: dict | None = No
     raise RuntimeError(f"API request failed after retries: {last_exc}")
 
 
+def resolve_tiktok_url(url: str) -> str:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            final = resp.geturl()
+        if "/photo/" in final or "/video/" in final:
+            return final.split("?")[0]
+    except Exception:
+        log.exception("resolve_tiktok_url failed for %s", url)
+    return url
+
+
 def tikwm_fetch(url: str) -> dict:
     """Free TikWM API. Normalised: id/title/author/images/play/size/alternates.
 
@@ -546,6 +558,9 @@ def tikwm_fetch(url: str) -> dict:
         "images": [fix(str(i)) for i in (data.get("images") or []) if i],
         "play": play,
         "size": int(data.get("size") or 0),
+            "width": int(data.get("width") or 0) or None,
+            "height": int(data.get("height") or 0) or None,
+            "duration": int(data.get("duration") or 0) or None,
         "alternates": [a for a in alternates if a],
         "provider": "tikwm",
     }
