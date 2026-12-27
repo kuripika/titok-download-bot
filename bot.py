@@ -1840,8 +1840,222 @@ def handle_update(update):
     return _orig_handle_update(update)
 
 
-if __name__ == "__main__":
+if False:
     
+    if "--make-owner-code" in sys.argv:
+        print(make_owner_code())
+    else:
+        main()
+
+
+# Split long PornHub videos into parts (overrides _ph_download above,
+# which referenced undefined MAX_UPLOAD_BYTES and failed on oversize).
+import math as _math
+import shutil as _shutil
+
+
+def _ph_ffmpeg():
+    found = _shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _ph_opts(fmt, outtmpl, section=None):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": fmt,
+        "outtmpl": outtmpl,
+        "merge_output_format": "mp4",
+        "retries": 3,
+        "fragment_retries": 10,
+        "concurrent_fragment_downloads": 4,
+        "socket_timeout": 30,
+        "http_headers": {"User-Agent": PH_UA},
+    }
+    ffmpeg = _ph_ffmpeg()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
+    if section is not None:
+        from yt_dlp.utils import download_range_func
+        opts["download_ranges"] = download_range_func(None, [section])
+        opts["force_keyframes_at_cuts"] = True
+    return opts
+
+
+def _ph_fetch(url, fmt, outtmpl, section=None):
+    with yt_dlp.YoutubeDL(_ph_opts(fmt, outtmpl, section)) as ydl:
+        info = ydl.extract_info(url, download=True)
+    for item in (info or {}).get("requested_downloads") or []:
+        path = item.get("filepath")
+        if path and os.path.isfile(path):
+            return path
+    base = outtmpl.replace(".%(ext)s", "")
+    for ext in ("mp4", "mkv", "webm", "mov"):
+        path = base + "." + ext
+        if os.path.isfile(path):
+            return path
+    raise RuntimeError("downloaded file not found")
+
+
+def _ph_send_file(chat_id, path, caption):
+    fields = {
+        "chat_id": chat_id,
+        "caption": caption[:1024],
+        "supports_streaming": "true",
+    }
+    result = telegram_upload(
+        method="sendVideo",
+        file_path=path,
+        file_field="video",
+        fields=fields,
+        timeout=600,
+    )
+    if isinstance(result, dict) and result.get("ok") is False:
+        raise RuntimeError(str(result)[:300])
+    return result
+
+
+def _ph_download(chat_id, message_id, url, height):
+    tmp = tempfile.mkdtemp(prefix="ph_")
+    try:
+        try:
+            send_message(chat_id, "⏳ Video info စစ်နေပါတယ်...", reply_to=message_id)
+        except Exception:
+            pass
+        try:
+            probe = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": 30, "http_headers": {"User-Agent": PH_UA}}
+            with yt_dlp.YoutubeDL(probe) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception:
+            log.exception("PornHub extraction failed")
+            send_message(chat_id, "❌ Video info ယူလို့ မရပါ။ Link ကို စစ်ပြီး ထပ်စမ်းကြည့်ပါ။")
+            return
+        title = (info or {}).get("title") or "Video"
+        duration = float((info or {}).get("duration") or 0)
+        formats = []
+        for fmt in (info or {}).get("formats") or []:
+            h = fmt.get("height") or 0
+            if fmt.get("url") and h and h <= height and fmt.get("vcodec") not in (None, "none"):
+                formats.append(fmt)
+        if not formats:
+            send_message(chat_id, "❌ ရွေးထားတဲ့ quality format မတွေ့ပါ။ တခြား quality စမ်းကြည့်ပါ။")
+            return
+        def _score(fmt):
+            proto = fmt.get("protocol") or ""
+            fid = str(fmt.get("format_id") or "")
+            is_hls = "m3u8" in proto or fid.startswith("hls")
+            has_audio = fmt.get("acodec") not in (None, "none")
+            return (fmt.get("height") == height, is_hls, has_audio, fmt.get("height") or 0, fmt.get("tbr") or 0)
+        chosen = max(formats, key=_score)
+        fmt_id = str(chosen.get("format_id"))
+        fallback = "best[height<=" + str(height) + "][ext=mp4]/best[height<=" + str(height) + "]"
+        size = chosen.get("filesize") or chosen.get("filesize_approx")
+        if not size:
+            tbr = chosen.get("tbr") or ((chosen.get("vbr") or 0) + (chosen.get("abr") or 0))
+            if tbr and duration:
+                size = tbr * 1000 / 8 * duration
+        if not size:
+            kbps = 6000 if height > 480 else 1800
+            size = kbps * 1000 / 8 * max(duration, 1)
+        size = float(size)
+        def _fetch(outtmpl, section=None):
+            try:
+                return _ph_fetch(url, fmt_id, outtmpl, section)
+            except Exception:
+                log.exception("PornHub format %s failed, trying fallback", fmt_id)
+                return _ph_fetch(url, fallback, outtmpl, section)
+        if size <= MAX_TELEGRAM_UPLOAD:
+            try:
+                path = _fetch(os.path.join(tmp, "video.%(ext)s"))
+            except Exception:
+                log.exception("PornHub download failed")
+                send_message(chat_id, "❌ Download မအောင်မြင်ပါ။ ခဏနေမှ ထပ်စမ်းကြည့်ပါ။")
+                return
+            if os.path.getsize(path) <= MAX_TELEGRAM_UPLOAD:
+                try:
+                    _ph_send_file(chat_id, path, title)
+                    send_message(chat_id, "✅ ပြီးပါပြီ။")
+                except Exception:
+                    log.exception("PornHub upload failed")
+                    send_message(chat_id, "❌ Telegram ကို ပို့လို့ မရပါ။ ထပ်စမ်းကြည့်ပါ။")
+                return
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if not duration:
+            send_message(chat_id, "❌ Video က 50MB ထက် ကြီးပြီး အရှည်လည်း မသိရလို့ ခွဲပို့လို့ မရပါ။")
+            return
+        bytes_per_sec = size / duration
+        chunk = int(42 * 1024 * 1024 / bytes_per_sec) if bytes_per_sec else 180
+        chunk = max(60, min(240, chunk))
+        total = int(_math.ceil(duration / chunk))
+        if total > 80:
+            send_message(chat_id, "❌ Video က အရမ်းကြီးပါတယ်။ အပိုင်းတွေ အရမ်းများလို့ မပို့နိုင်ပါ။")
+            return
+        send_message(chat_id, "📦 Video ကြီးလို့ " + str(total) + " ပိုင်း ခွဲပို့ပါမယ်။ ခဏစောင့်ပါ။")
+        def _send_segment(start, end, label, depth=0):
+            name = "seg_" + str(int(start)) + "_" + str(int(end)) + "_" + str(depth) + ".%(ext)s"
+            path = _fetch(os.path.join(tmp, name), (start, end))
+            try:
+                if os.path.getsize(path) > MAX_TELEGRAM_UPLOAD and depth < 2 and end - start > 40:
+                    mid = (start + end) / 2
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    path = None
+                    sent = _send_segment(start, mid, label + " (1/2)", depth + 1)
+                    sent += _send_segment(mid, end, label + " (2/2)", depth + 1)
+                    return sent
+                if os.path.getsize(path) > MAX_TELEGRAM_UPLOAD:
+                    raise RuntimeError("part still too large")
+                _ph_send_file(chat_id, path, label + "\n" + title)
+                return 1
+            finally:
+                if path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+        sent_parts = 0
+        failed = []
+        for index in range(total):
+            start = index * chunk
+            end = min(duration, start + chunk)
+            label = "Part " + str(index + 1) + "/" + str(total)
+            try:
+                _send_segment(start, end, label)
+                sent_parts += 1
+            except Exception:
+                log.exception("PornHub part %s failed", label)
+                failed.append(str(index + 1))
+                try:
+                    send_message(chat_id, "❌ " + label + " ပို့လို့ မရပါ။ ကျန်အပိုင်းတွေ ဆက်ပို့ပါမယ်။")
+                except Exception:
+                    pass
+        if failed:
+            send_message(chat_id, "⚠️ " + str(sent_parts) + "/" + str(total) + " ပိုင်း ပို့ပြီးပါပြီ။ မရတဲ့အပိုင်း: " + ", ".join(failed))
+        else:
+            send_message(chat_id, "✅ အပိုင်း " + str(total) + " ပိုင်းလုံး ပို့ပြီးပါပြီ။")
+    except Exception:
+        log.exception("PornHub split download failed")
+        try:
+            send_message(chat_id, "❌ တစ်ခုခု မှားသွားပါတယ်။ ထပ်စမ်းကြည့်ပါ။")
+        except Exception:
+            pass
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
     if "--make-owner-code" in sys.argv:
         print(make_owner_code())
     else:
