@@ -1894,7 +1894,7 @@ def _ph_fetch(url, fmt, outtmpl, section=None):
         info = ydl.extract_info(url, download=True)
     for item in (info or {}).get("requested_downloads") or []:
         path = item.get("filepath")
-        if path and os.path.isfile(path) and os.path.getsize(path) > 0: log.info("PornHub part ready: %s bytes", os.path.getsize(path));
+        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
             return path
     base = outtmpl.replace(".%(ext)s", "")
     for ext in ("mp4", "mkv", "webm", "mov"):
