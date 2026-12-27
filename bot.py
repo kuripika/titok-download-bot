@@ -1738,7 +1738,7 @@ def _ph_download(chat_id, message_id, url, height):
                 "socket_timeout": 60,
                 "retries": 3,
                 "fragment_retries": 3,
-                "concurrent_fragment_downloads": 4,
+                "concurrent_fragment_downloads": 1,
                 "noprogress": True,
             }
             with yt_dlp.YoutubeDL(options) as ydl:
@@ -1875,7 +1875,7 @@ def _ph_opts(fmt, outtmpl, section=None):
         "merge_output_format": "mp4",
         "retries": 3,
         "fragment_retries": 10,
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 1,
         "socket_timeout": 30,
         "http_headers": _ph.headers(PH_UA), **({"impersonate": _t} if (_t := _ph.impersonate_target(log)) is not None else {}),
     }
@@ -1885,7 +1885,7 @@ def _ph_opts(fmt, outtmpl, section=None):
     if section is not None:
         from yt_dlp.utils import download_range_func
         opts["download_ranges"] = download_range_func(None, [section])
-        opts["force_keyframes_at_cuts"] = True
+        opts["force_keyframes_at_cuts"] = False  # stream copy: re-encoding OOM-killed ffmpeg (exit -9) on the small host
     return opts
 
 
@@ -1894,7 +1894,7 @@ def _ph_fetch(url, fmt, outtmpl, section=None):
         info = ydl.extract_info(url, download=True)
     for item in (info or {}).get("requested_downloads") or []:
         path = item.get("filepath")
-        if path and os.path.isfile(path):
+        if path and os.path.isfile(path) and os.path.getsize(path) > 0: log.info("PornHub part ready: %s bytes", os.path.getsize(path));
             return path
     base = outtmpl.replace(".%(ext)s", "")
     for ext in ("mp4", "mkv", "webm", "mov"):
@@ -1917,7 +1917,7 @@ def _ph_send_file(chat_id, path, caption):
         fields=fields,
         timeout=600,
     )
-    if isinstance(result, dict) and result.get("ok") is False:
+    if (os.remove(path) if os.path.exists(path) else None, isinstance(result, dict) and result.get("ok") is False)[1]:  # delete immediately after send; no file_id cache
         raise RuntimeError(str(result)[:300])
     return result
 
@@ -1994,7 +1994,7 @@ def _ph_download(chat_id, message_id, url, height):
             send_message(chat_id, "❌ Video က 50MB ထက် ကြီးပြီး အရှည်လည်း မသိရလို့ ခွဲပို့လို့ မရပါ။")
             return
         bytes_per_sec = size / duration
-        chunk = int(42 * 1024 * 1024 / bytes_per_sec) if bytes_per_sec else 180
+        chunk = int(32 * 1024 * 1024 / bytes_per_sec) if bytes_per_sec else 180
         chunk = max(60, min(240, chunk))
         total = int(_math.ceil(duration / chunk))
         if total > 80:
@@ -2083,7 +2083,7 @@ def _ph_send_file(chat_id, path, caption):
         fields=fields,
         timeout=600,
     )
-    if isinstance(result, dict) and result.get("ok") is False:
+    if (os.remove(path) if os.path.exists(path) else None, isinstance(result, dict) and result.get("ok") is False)[1]:  # delete immediately after send; no file_id cache
         raise RuntimeError(str(result)[:300])
     return result
 
