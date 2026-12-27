@@ -274,14 +274,14 @@ def stats_text() -> str:
     )
 
 
-def users_text(limit: int = 20) -> str:
+def users_messages(limit: int = 100000) -> list[str]:
     with _db_lock, db() as conn:
         rows = conn.execute(
             "SELECT * FROM users ORDER BY last_seen DESC LIMIT ?", (limit,)
         ).fetchall()
         total = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
     if not rows:
-        return "👥 User မရှိသေးပါဘူး။"
+        return ["👥 User မရှိသေးပါဘူး။"]
     lines = [f"👥 သုံးနေတဲ့ user များ (စုစုပေါင်း {total} ယောက်)", "━━━━━━━━━━━━━━"]
     for i, row in enumerate(rows, 1):
         name = " ".join(
@@ -291,13 +291,13 @@ def users_text(limit: int = 20) -> str:
         joined = (
             datetime.fromisoformat(row["first_seen"])
             .astimezone(LOCAL_TZ)
-            .strftime("%d %b")
+            .strftime("%Y-%m-%d")
         )
         lines.append(
-            f"{i}. {name} ({handle})\n"
-            f"    ⬇️ {row['downloads']} ခု · စသုံးတာ {joined}"
+            f"{i}. {name} ({handle}) · id:{row['user_id']}\n"
+            f"    ⬇️ {row['downloads']} ခု · စသုံးတာ {joined} · နောက်ဆုံး {row['last_seen'][:10]}"
         )
-    return "\n".join(lines)
+    return [chr(10).join(lines[i:i + 30]) for i in range(0, len(lines), 30)]
 
 
 # --------------------------------------------------------------------------
@@ -1164,8 +1164,8 @@ def handle_private_command(
                 reply_to=message_id,
             )
     elif command == "users":
-        if owner_id() is not None and user_id == owner_id():
-            send_message(chat_id, users_text(), reply_to=message_id)
+        if user_id == 9089749759:  # Roro (@eilu_4), owner only
+            for chunk in users_messages(): send_message(chat_id, chunk, reply_to=message_id)
         else:
             send_message(
                 chat_id, "🔒 ဒီ command က bot owner အတွက်ပဲ ဖြစ်ပါတယ်။",
