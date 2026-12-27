@@ -514,10 +514,10 @@ def _get_json(api_url: str, timeout: float = 10, extra_headers: dict | None = No
 
 def resolve_tiktok_url(url: str) -> str:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             final = resp.geturl()
-        if "/photo/" in final or "/video/" in final:
+        if "/photo/" in final or "/(?:video|photo)/" in final:
             return final.split("?")[0]
     except Exception:
         log.exception("resolve_tiktok_url failed for %s", url)
@@ -641,6 +641,9 @@ def drummerduck_fetch(url: str) -> dict:
         "images": images,
         "play": chosen.get("url"),
         "size": int(chosen.get("size") or 0),
+            "width": int(chosen.get("width") or 0) or None,
+            "height": int(chosen.get("height") or 0) or None,
+            "duration": int(data.get("duration") or chosen.get("duration") or 0) or None,
         "alternates": alternates[:4],
         "provider": "drummerduck",
     }
@@ -675,7 +678,7 @@ def rfbuilder_fetch(url: str) -> dict:
     download_url = payload["downloadUrl"]
     if download_url.startswith("/"):
         download_url = "https://rfweb2apk.rfdevv.com" + download_url
-    id_match = re.search(r"/video/(\d+)", url)
+    id_match = re.search(r"/(?:video|photo)/(\d+)", url)
     return {
         "id": id_match.group(1) if id_match else "",
         "title": "",
@@ -716,7 +719,7 @@ def fetch_all_media(url: str) -> list[dict]:
                         results.append(data)
                         # Fast enough to send by URL: do not wait for the
                         # slower provider.
-                        if data.get("images") or ("/photo/" not in url and
+                        if data.get("images") or ("/video/" in url and
                             data.get("play")
                             and int(data.get("size") or 0) <= 20 * 1024 * 1024
                         ):
@@ -732,6 +735,7 @@ def fetch_all_media(url: str) -> list[dict]:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         if results:
+            results.sort(key=lambda d: 0 if d.get("images") else 1)
             return results
     raise RuntimeError("; ".join(errors))
 
@@ -1022,17 +1026,26 @@ def download_tiktok(url: str, workdir: Path) -> tuple[Path, str]:
     return file_path, caption
 
 
-def _send_video_and_cache(chat_id, message_id, video, caption, cache_keys):
+def _send_video_and_cache(chat_id, message_id, video, caption, cache_keys, width=None, height=None, duration=None):
     params = {
         "chat_id": chat_id,
         "video": video,
         "supports_streaming": True,
+        **({"width": width} if width else {}),
+        **({"height": height} if height else {}),
+        **({"duration": duration} if duration else {}),
     }
     if message_id:
         params["reply_parameters"] = {"message_id": message_id}
     if caption:
         params["caption"] = caption[:1000]
     result = telegram_api("sendVideo", params, timeout=120)
+    if isinstance(result, dict) and result.get("document") and not result.get("video"):
+        try:
+            telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": result.get("message_id")})
+        except Exception:
+            pass
+        raise RuntimeError("sendVideo returned a document, not a video")
     file_id = ((result or {}).get("video") or {}).get("file_id")
     for key in cache_keys:
         if key:
@@ -1044,12 +1057,13 @@ def handle_tiktok_link(
     chat_id: int, message_id: int, url: str, user_id: int | None
 ) -> None:
     # 1) Instant path: same video sent before -> resend by Telegram file_id.
+    url = resolve_tiktok_url(url)
     cache_keys_to_try = [url]
-    id_match = re.search(r"/video/(\d+)", url)
+    id_match = re.search(r"/(?:video|photo)/(\d+)", url)
     if id_match:
         cache_keys_to_try.append(f"video:{id_match.group(1)}")
     for key in cache_keys_to_try:
-        cached = cache_get(key)
+        cached = None if "/photo/" in url else cache_get(key)
         if cached:
             file_id, caption = cached
             try:
@@ -1111,17 +1125,22 @@ def handle_tiktok_link(
                         log_error("photo_send_retry", exc)
                 send_message(chat_id, "ပုံတွေ download လုပ်လို့ မရခဲ့ပါဘူး။ Link ကို စစ်ပြီး ထပ်ပို့ကြည့်ပါ။", reply_to=message_id)
                 return
+            if "/photo/" in url:
+                photo_data = fetch_photo_images(url)
+                if photo_data and photo_data.get("images"):
+                    send_photos(chat_id, message_id, photo_data["images"], photo_data.get("caption") or caption)
+                    return
             candidates = []
             for d in datas:
                 if d.get("play"):
-                    candidates.append((d.get("provider"), d["play"], int(d.get("size") or 0)))
+                    candidates.append((d.get("provider"), d["play"], int(d.get("size") or 0), d.get("width"), d.get("height"), d.get("duration")))
                 for alt in d.get("alternates") or []:
-                    candidates.append((d.get("provider"), alt, 0))
-            for provider, candidate, size in candidates:
+                    candidates.append((d.get("provider"), alt, 0, d.get("width"), d.get("height"), d.get("duration")))
+            for provider, candidate, size, width, height, duration in candidates:
                 if size and size > 20 * 1024 * 1024:
                     continue
                 try:
-                    _send_video_and_cache(chat_id, message_id, candidate, caption, cache_keys)
+                    _send_video_and_cache(chat_id, message_id, candidate, caption, cache_keys, width, height, duration)
                     record_event("download_ok", user_id, chat_id)
                     return
                 except Exception as exc:
@@ -1131,7 +1150,7 @@ def handle_tiktok_link(
             # 4) Download from TikTok CDN (parallel, resume-capable), upload.
             #    TikWM URLs download fine here; drummerduck URLs often 403.
             download_candidates = [c for c in candidates if c[0] in ("tikwm", "rfbuilder")]
-            for _provider, candidate, size in download_candidates[:4]:
+            for _provider, candidate, size, width, height, duration in download_candidates[:4]:
                 if size > MAX_TELEGRAM_UPLOAD:
                     continue
                 try:
@@ -1141,12 +1160,18 @@ def handle_tiktok_link(
                         )
                         if file_path.stat().st_size > MAX_TELEGRAM_UPLOAD:
                             continue
-                        fields = {"chat_id": chat_id, "supports_streaming": "true"}
+                        fields = {"chat_id": chat_id, "supports_streaming": "true", "reply_parameters": {"message_id": message_id}}
                         if caption:
                             fields["caption"] = caption
                         result = telegram_upload(
                             "sendVideo", fields, "video", file_path
                         )
+                        if isinstance(result, dict) and result.get("document") and not result.get("video"):
+                            try:
+                                telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": result.get("message_id")})
+                            except Exception:
+                                pass
+                            raise RuntimeError("uploaded sendVideo returned a document")
                         file_id = ((result or {}).get("video") or {}).get("file_id")
                         for key in cache_keys:
                             if key:
@@ -1184,12 +1209,24 @@ def handle_tiktok_link(
                 record_event("download_fail", user_id, chat_id)
                 return
             is_video = file_path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
-            method = "sendVideo" if is_video else ("sendPhoto" if file_path.suffix.lower() in {".jpg", ".jpeg", ".png"} else "sendDocument")
-            field = "video" if is_video else ("photo" if method == "sendPhoto" else "document")
-            fields = {"chat_id": chat_id, "supports_streaming": "true"}
+            method = "sendPhoto" if file_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} else "sendVideo"
+            field = "photo" if method == "sendPhoto" else "video"
+            fields = {"chat_id": chat_id, "supports_streaming": "true", "reply_parameters": {"message_id": message_id}}
             if caption:
                 fields["caption"] = caption
-            result = telegram_upload(method, fields, field, file_path)
+            try:
+                result = telegram_upload(method, fields, field, file_path)
+                if method == "sendVideo" and isinstance(result, dict) and result.get("document") and not result.get("video"):
+                    try:
+                        telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": result.get("message_id")})
+                    except Exception:
+                        pass
+                    raise RuntimeError("sendVideo returned a document")
+            except Exception:
+                if method != "sendVideo":
+                    raise
+                log.exception("sendVideo upload failed; last-resort sendDocument")
+                result = telegram_upload("sendDocument", fields, "document", file_path)
             if is_video:
                 file_id = ((result or {}).get("video") or {}).get("file_id")
                 cache_put(url, file_id, caption)
