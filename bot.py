@@ -1885,6 +1885,8 @@ def _ph_opts(fmt, outtmpl, section=None):
     if section is not None:
         from yt_dlp.utils import download_range_func
         opts["download_ranges"] = download_range_func(None, [section])
+        opts["overwrites"] = True
+        opts["continuedl"] = False
         opts["force_keyframes_at_cuts"] = False  # stream copy: re-encoding OOM-killed ffmpeg (exit -9) on the small host
     return opts
 
@@ -2002,7 +2004,10 @@ def _ph_download(chat_id, message_id, url, height):
             return
         send_message(chat_id, "📦 Video ကြီးလို့ " + str(total) + " ပိုင်း ခွဲပို့ပါမယ်။ ခဏစောင့်ပါ။")
         def _send_segment(start, end, label, depth=0):
-            name = "seg_" + str(int(start)) + "_" + str(int(end)) + "_" + str(depth) + ".%(ext)s"
+            if end - start < 1:
+                log.warning("PornHub part %s skipped empty range start=%.3f end=%.3f", label, start, end)
+                return 0
+            name = "seg_" + str(int(start * 1000)) + "_" + str(int(end * 1000)) + "_" + str(depth) + "_" + uuid.uuid4().hex[:12] + ".%(ext)s"
             path = _fetch(os.path.join(tmp, name), (start, end))
             try:
                 if os.path.getsize(path) > MAX_TELEGRAM_UPLOAD and depth < 2 and end - start > 40:
@@ -2017,6 +2022,14 @@ def _ph_download(chat_id, message_id, url, height):
                     return sent
                 if os.path.getsize(path) > MAX_TELEGRAM_UPLOAD:
                     raise RuntimeError("part still too large")
+                signature = (os.path.getsize(path), hashlib.sha256(open(path, "rb").read()).hexdigest())
+                log.info("PornHub part %s range start=%.3f end=%.3f size=%d sha256=%s", label, start, end, signature[0], signature[1][:16])
+                if signature in sent_signatures:
+                    log.warning("PornHub part %s duplicate of an earlier part range start=%.3f end=%.3f size=%d sha256=%s", label, start, end, signature[0], signature[1][:16])
+                    if not label.endswith(" [retry]"):
+                        return _send_segment(start, end, label + " [retry]", depth)
+                    return 0
+                sent_signatures.add(signature)
                 _ph_send_file(chat_id, path, label + "\n" + title)
                 return 1
             finally:
@@ -2025,11 +2038,20 @@ def _ph_download(chat_id, message_id, url, height):
                         os.remove(path)
                     except OSError:
                         pass
+        sent_signatures = set()
         sent_parts = 0
         failed = []
-        for index in range(total):
-            start = index * chunk
-            end = min(duration, start + chunk)
+        ranges = []
+        range_start = 0.0
+        while range_start < duration - 1:
+            range_end = min(duration, range_start + chunk)
+            if range_end - range_start < 1:
+                break
+            ranges.append((range_start, range_end))
+            range_start = range_end
+        total = len(ranges)
+        log.info("PornHub split duration=%.3f chunk=%.3f ranges=%s", duration, chunk, [(round(a, 3), round(b, 3)) for a, b in ranges])
+        for index, (start, end) in enumerate(ranges):
             label = "Part " + str(index + 1) + "/" + str(total)
             try:
                 _send_segment(start, end, label)
